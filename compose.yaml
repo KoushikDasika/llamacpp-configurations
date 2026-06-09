@@ -1,0 +1,95 @@
+# llama.cpp Docker Compose — infra config (GPU, image, ports)
+# Primary interface: just <recipe>
+# Direct compose: CTX=131072 docker compose run --rm --service-ports qwen
+#
+# MMPROJ env var controls vision flag on qwen* services:
+#   unset or MMPROJ=--no-mmproj  → text-only (default)
+#   MMPROJ=                      → load multimodal projector
+
+x-llama: &base
+  image: ${IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
+  ports:
+    - "8080:8080"
+  stdin_open: true
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+services:
+
+  # Qwen3.6-35B-A3B MoE Q4 + KV in RAM — primary daily driver (~85-100 t/s)
+  qwen:
+    <<: *base
+    command: >-
+      -hf unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-Q4_K_XL
+      -ngl 99
+      -c ${CTX:-262144} -fa on -np 1
+      -t 20
+      --cache-type-k q4_0 --cache-type-v q4_0
+      --no-kv-offload
+      ${MMPROJ---no-mmproj}
+
+  # Same model, q8 KV cache for better long-context precision
+  qwen-a3b-kv:
+    <<: *base
+    command: >-
+      -hf unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-Q4_K_XL
+      -ngl 99
+      -c ${CTX:-262144} -fa on -np 1
+      --cache-type-k q4_0 --cache-type-v q4_0
+      --no-kv-offload
+      --spec-type draft-mtp --spec-draft-n-max 4
+      ${MMPROJ---no-mmproj}
+
+  # Higher quant via MoE expert offload to CPU/RAM — QUANT and NCMOE overridable
+  qwen-a3b-big:
+    <<: *base
+    command: >-
+      -hf unsloth/Qwen3.6-35B-A3B-MTP-GGUF:${QUANT:-UD-Q6_K_XL}
+      -ngl 99 -ncmoe ${NCMOE:-24}
+      -c ${CTX:-262144} -fa on -np 1
+      --cache-type-k q8_0 --cache-type-v q8_0
+      --spec-type draft-mtp --spec-draft-n-max 2
+      ${MMPROJ---no-mmproj}
+
+  # Qwen3.6-27B dense Q4 + MTP spec decode (~55-65 t/s, 16.7GB)
+  qwen-dense:
+    <<: *base
+    command: >-
+      -hf unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q4_K_XL
+      -ngl 99
+      -c ${CTX:-262144} -fa on -np 1
+      --cache-type-k q8_0 --cache-type-v q8_0
+      --spec-type draft-mtp --spec-draft-n-max 2
+      ${MMPROJ---no-mmproj}
+
+  # Qwen3.6-27B dense, no speculative draft (~37 t/s)
+  qwen-dense-plain:
+    <<: *base
+    command: >-
+      -hf unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q4_K_XL
+      -ngl 99 -c ${CTX:-262144} -fa on -np 1
+      ${MMPROJ---no-mmproj}
+
+  # gemma-4-12B QAT + MTP speculative decode (~120 t/s on RTX 5090)
+  gemma:
+    <<: *base
+    command: >-
+      -hf unsloth/gemma-4-12B-it-qat-GGUF
+      -hfd Janvitos/gemma-4-12B-it-qat-assistant-MTP-Q8_0-GGUF:Q8_0
+      -ngl 99 -ngld 99
+      -c ${CTX:-200000} --no-mmproj -fa on -np 6
+      --cache-type-k q8_0 --cache-type-v q8_0
+      --spec-type draft-mtp --spec-draft-n-max 4
+
+  # gemma-4-12B QAT, no speculative draft (~93 t/s)
+  gemma-plain:
+    <<: *base
+    command: >-
+      -hf unsloth/gemma-4-12B-it-qat-GGUF
+      -ngl 99 -c ${CTX:-200000} --no-mmproj -fa on -np 6
+      --cache-type-k q8_0 --cache-type-v q8_0
